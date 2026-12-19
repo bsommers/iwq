@@ -4,6 +4,18 @@ All notable changes to `iwq` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-19
+
+### Added
+- Phase 2 `TemporalQueueBackend` transport layer (`src/iwq/backends/temporal_backend.py`): `TemporalTransport` protocol, deterministic thread-safe `InMemoryTemporalTransport` (signals `approve_ship`, `pause_execution`, `resume_execution`, `cancel_idea`, state queries, and Saga compensations), and lazy-imported `TemporalSdkTransport` (`build_idea_workflow_classes`, `create_temporal_worker`) preserving zero runtime dependencies.
+- Phase 3 read-side HydraDB lineage projection (`src/iwq/lineage.py`, ADR-003): `LineageGraph`, `build_lineage_graph`, OpenCypher escaping/emitter (`to_opencypher_statements`), local GraphRAG queries (`query_idea_lineage`, `query_by_repo`, `query_by_capability`), incremental `HydraDBProjector` with atomic cursor persistence and loopback-safe HTTP push.
+- CLI subcommands `iwq lineage export`, `iwq lineage project`, and `iwq lineage query` (`src/iwq/cli.py`).
+- YAML block-list frontmatter parsing (`tags`, `caps`, `capabilities_required`, quoted values, inline comments) in `parse_idea_markdown` (`src/iwq/intake.py`).
+
+### Fixed
+- Converted `IdeaStore._connect` (`src/iwq/store.py`) to a `@contextmanager` closing SQLite connections deterministically in `finally` and wrapped test `_expire_lease` helpers in `contextlib.closing`, eliminating all `ResourceWarning: unclosed database` leaks.
+- Added `_urlopen_loopback_safe` and explicit `HTTPError.close()` in `IntakeClient._http` (`src/iwq/intake.py`) so loopback HTTP bypasses inherited `HTTP_PROXY`.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

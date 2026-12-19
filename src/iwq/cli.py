@@ -12,6 +12,7 @@ from typing import Any
 from .gui import run_gui
 from .httpd import DEFAULT_BIND, create_server
 from .intake import IntakeClient, ingest_path, open_in_editor, parse_idea_markdown, watch_ingest
+from .lineage import HydraDBProjector, build_lineage_graph, to_opencypher_statements
 from .models import IwqError
 from .store import IdeaStore
 from .tui import run_tui
@@ -152,6 +153,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_srv = sub.add_parser("serve", parents=[common], help="Start loopback HTTP + MCP server")
     p_srv.add_argument("--bind", default=DEFAULT_BIND, help=f"Loopback HOST:PORT (default {DEFAULT_BIND})")
+
+    p_lin = sub.add_parser("lineage", help="Read-side HydraDB lineage projection and queries")
+    lin_sub = p_lin.add_subparsers(dest="lineage_cmd", required=True)
+
+    p_lin_exp = lin_sub.add_parser("export", parents=[common], help="Export full lineage graph to JSON or OpenCypher")
+    p_lin_exp.add_argument("--out", default=None, help="Output file path (prints to stdout when omitted)")
+    p_lin_exp.add_argument("--format", dest="export_format", choices=["json", "cypher"], default="cypher")
+
+    p_lin_proj = lin_sub.add_parser("project", parents=[common], help="Incrementally project new events to HydraDB")
+    p_lin_proj.add_argument("--hydradb-url", default=os.environ.get("HYDRADB_URL") or None, help="HydraDB HTTP base URL")
+    p_lin_proj.add_argument("--cursor", default=None, help="Cursor file path")
+    p_lin_proj.add_argument("--dry-run", action="store_true", help="Compute projection without pushing or advancing cursor")
+
+    p_lin_q = lin_sub.add_parser("query", parents=[common], help="Query local lineage graph")
+    q_grp = p_lin_q.add_mutually_exclusive_group(required=True)
+    q_grp.add_argument("--idea", default=None, help="Query lineage for an idea ID")
+    q_grp.add_argument("--repo", default=None, help="Query ideas connected to a repository")
+    q_grp.add_argument("--cap", default=None, help="Query ideas requiring a capability")
 
     return p
 
@@ -308,6 +327,76 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             finally:
                 srv.server_close()
+            return 0
+        if args.cmd == "lineage":
+            if args.url:
+                raise IwqError("command 'lineage' reads local SQLite directly; omit --url and pass --db")
+            store = IdeaStore(db_path=args.db)
+            if args.lineage_cmd == "export":
+                graph, max_event_id = build_lineage_graph(store, since_event_id=0)
+                if args.out:
+                    out_path = Path(os.path.expanduser(args.out))
+                    if args.export_format == "cypher":
+                        stmts = to_opencypher_statements(graph)
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text(";\n".join(stmts) + ";\n" if stmts else "", encoding="utf-8")
+                        _emit(
+                            {
+                                "exported": True,
+                                "out": str(out_path),
+                                "format": "cypher",
+                                "nodes": len(graph.nodes),
+                                "edges": len(graph.edges),
+                                "statements": len(stmts),
+                                "max_event_id": max_event_id,
+                            },
+                            args.json,
+                        )
+                    else:
+                        payload = graph.to_dict()
+                        payload["max_event_id"] = max_event_id
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                        _emit(
+                            {
+                                "exported": True,
+                                "out": str(out_path),
+                                "format": "json",
+                                "nodes": len(graph.nodes),
+                                "edges": len(graph.edges),
+                                "max_event_id": max_event_id,
+                            },
+                            args.json,
+                        )
+                elif args.export_format == "cypher":
+                    stmts = to_opencypher_statements(graph)
+                    if args.json:
+                        _emit({"statements": stmts, "nodes": len(graph.nodes), "edges": len(graph.edges), "max_event_id": max_event_id}, True)
+                    else:
+                        if stmts:
+                            print(";\n".join(stmts) + ";")
+                else:
+                    payload = graph.to_dict()
+                    payload["max_event_id"] = max_event_id
+                    _emit(payload, args.json)
+                return 0
+            if args.lineage_cmd == "project":
+                cursor_path = Path(os.path.expanduser(args.cursor)) if args.cursor else None
+                projector = HydraDBProjector(
+                    store,
+                    cursor_path=cursor_path,
+                    hydradb_url=args.hydradb_url,
+                )
+                res = projector.project_once(dry_run=args.dry_run)
+                _emit(res, args.json)
+                return 0
+            graph, _ = build_lineage_graph(store, since_event_id=0)
+            if args.idea:
+                _emit(graph.query_idea_lineage(args.idea), args.json)
+            elif args.repo:
+                _emit(graph.query_by_repo(args.repo), args.json)
+            else:
+                _emit(graph.query_by_capability(args.cap), args.json)
             return 0
     except (IwqError, json.JSONDecodeError, ValueError, OSError) as exc:
         if args.json:

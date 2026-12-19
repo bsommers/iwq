@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import sys
 import tempfile
@@ -18,7 +19,7 @@ from iwq.tui import TuiController  # noqa: E402
 
 
 def _expire_lease(db_path: Path, idea_id: str) -> None:
-    with sqlite3.connect(str(db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute(
             "UPDATE ideas SET lease_expires_at = '2000-01-01T00:00:00Z' WHERE idea_id = ?",
             (idea_id,),

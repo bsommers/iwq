@@ -1,9 +1,11 @@
 """Unit tests for IdeaStore SQLite WAL atomicity, fencing epochs, retries, and reaping."""
 
+import gc
 import sys
 import tempfile
 import threading
 import unittest
+import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -131,6 +133,40 @@ class StoreFencingTest(unittest.TestCase):
 
         self.assertEqual(len(claimed_ids), 6)
         self.assertEqual(len(set(claimed_ids)), 6)
+
+    def test_lifecycle_emits_zero_resource_warnings(self) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            with tempfile.TemporaryDirectory() as tmp:
+                store = IdeaStore(Path(tmp) / "rw.db")
+                store.init_db()
+
+                item1, _ = store.enqueue(title="Complete Me", spec_markdown="spec 1")
+                c1 = store.claim(worker_id="w1", ttl_sec=60)
+                self.assertTrue(c1.claimed)
+                store.heartbeat(idea_id=item1.idea_id, worker_id="w1", lease_epoch=c1.lease_epoch, ttl_sec=60)
+                store.complete(idea_id=item1.idea_id, worker_id="w1", lease_epoch=c1.lease_epoch, result_summary={"ok": True})
+
+                item2, _ = store.enqueue(title="Fail Me", spec_markdown="spec 2", max_attempts=3)
+                c2 = store.claim(worker_id="w2", ttl_sec=60)
+                self.assertTrue(c2.claimed)
+                store.fail(idea_id=item2.idea_id, worker_id="w2", lease_epoch=c2.lease_epoch, error_detail="boom")
+                c2_reclaim = store.claim(worker_id="w2", ttl_sec=60)
+                self.assertTrue(c2_reclaim.claimed)
+                with store._connect() as conn:
+                    conn.execute(
+                        "UPDATE ideas SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE idea_id = ?",
+                        (item2.idea_id,),
+                    )
+                store.reap_expired()
+                store.cancel(idea_id=item2.idea_id, reason="done")
+
+                store.list_events(idea_id=item1.idea_id)
+                store.doctor()
+                gc.collect()
+
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [])
 
 
 if __name__ == "__main__":

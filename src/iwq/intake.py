@@ -39,6 +39,8 @@ def parse_idea_markdown(text: str, fallback_title: str = "Untitled Idea") -> dic
     """Parse optional YAML-style `---` frontmatter and Markdown spec body using stdlib only."""
     lines = text.splitlines()
     meta: dict[str, str] = {}
+    list_meta: dict[str, list[str]] = {}
+    current_list_key: str | None = None
     body_lines = lines
 
     if lines and lines[0].strip() == "---":
@@ -50,10 +52,28 @@ def parse_idea_markdown(text: str, fallback_title: str = "Untitled Idea") -> dic
         if end_idx is not None:
             for fm_line in lines[1:end_idx]:
                 stripped = fm_line.strip()
-                if not stripped or stripped.startswith("#") or ":" not in stripped:
+                if not stripped or stripped.startswith("#"):
                     continue
-                key, raw_val = stripped.split(":", 1)
-                meta[key.strip().lower()] = raw_val.strip()
+                if current_list_key is not None and (stripped.startswith("- ") or stripped == "-"):
+                    raw_item = stripped[1:].strip()
+                    if not (raw_item.startswith('"') or raw_item.startswith("'")):
+                        raw_item = raw_item.split(" #", 1)[0].strip()
+                    val = _unquote(raw_item)
+                    if val:
+                        list_meta.setdefault(current_list_key, []).append(val)
+                    continue
+                if ":" in stripped:
+                    key, raw_val = stripped.split(":", 1)
+                    k = key.strip().lower()
+                    v = raw_val.strip()
+                    meta[k] = v
+                    if v == "":
+                        current_list_key = k
+                        list_meta.setdefault(k, [])
+                    else:
+                        current_list_key = None
+                else:
+                    current_list_key = None
             body_lines = lines[end_idx + 1 :]
 
     body = "\n".join(body_lines).lstrip("\n")
@@ -84,17 +104,35 @@ def parse_idea_markdown(text: str, fallback_title: str = "Untitled Idea") -> dic
         except ValueError:
             max_attempts = 3
 
+    tags = (
+        list_meta["tags"]
+        if list_meta.get("tags")
+        else (_parse_list_value(meta["tags"]) if "tags" in meta else [])
+    )
+    capabilities_required = (
+        list_meta.get("caps")
+        or list_meta.get("capabilities_required")
+        or _parse_list_value(meta.get("caps") or meta.get("capabilities_required") or "")
+    )
+
     return {
         "title": title[:160],
         "spec_markdown": body.strip() or text.strip(),
         "priority": priority,
         "target_profile": target_profile,
         "repo_target": _unquote(meta.get("repo") or meta.get("repo_target") or ""),
-        "tags": _parse_list_value(meta["tags"]) if "tags" in meta else [],
-        "capabilities_required": _parse_list_value(meta.get("caps") or meta.get("capabilities_required") or ""),
+        "tags": tags,
+        "capabilities_required": capabilities_required,
         "max_attempts": max_attempts,
         "idempotency_key": _unquote(meta["idempotency_key"]) if "idempotency_key" in meta else None,
     }
+
+
+def _urlopen_loopback_safe(req: urllib.request.Request, timeout: float) -> Any:
+    hostname = urllib.parse.urlparse(req.full_url).hostname
+    if hostname in {"127.0.0.1", "localhost", "::1"}:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 class IntakeClient:
@@ -123,10 +161,13 @@ class IntakeClient:
         if payload is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _urlopen_loopback_safe(req, timeout=self.timeout) as resp:
                 return dict(json.loads(resp.read().decode("utf-8")))
         except urllib.error.HTTPError as err:
-            raw = err.read().decode("utf-8", errors="replace")
+            try:
+                raw = err.read().decode("utf-8", errors="replace")
+            finally:
+                err.close()
             try:
                 msg = str(json.loads(raw).get("error", raw))
             except json.JSONDecodeError:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import sys
@@ -20,7 +21,7 @@ from iwq.models import IwqError, ValidationError  # noqa: E402
 
 
 def _expire_lease(db_path: Path, idea_id: str) -> None:
-    with sqlite3.connect(str(db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute(
             "UPDATE ideas SET lease_expires_at = '2000-01-01T00:00:00Z' WHERE idea_id = ?",
             (idea_id,),
@@ -77,8 +78,7 @@ class ParseIdeaMarkdownTest(unittest.TestCase):
         self.assertEqual(parsed["tags"], [])
         self.assertEqual(parsed["capabilities_required"], ["gpu", "linux"])
 
-    def test_block_list_lines_ignored_safely(self) -> None:
-        # Stdlib colon-only frontmatter parser skips YAML block-list item lines without crashing.
+    def test_block_list_parsing(self) -> None:
         md = (
             "---\n"
             "title: Block List Sample\n"
@@ -90,8 +90,51 @@ class ParseIdeaMarkdownTest(unittest.TestCase):
         )
         parsed = parse_idea_markdown(md)
         self.assertEqual(parsed["title"], "Block List Sample")
-        self.assertEqual(parsed["tags"], [])
+        self.assertEqual(parsed["tags"], ["alpha", "beta"])
         self.assertEqual(parsed["spec_markdown"], "Spec body.")
+
+    def test_block_list_caps_quotes_comments_and_edge_cases(self) -> None:
+        md_caps = (
+            "---\n"
+            "title: Caps Block List\n"
+            "tags:\n"
+            "  - \"a: b\"\n"
+            "  - 'om1-remote'\n"
+            "  # comment inside list\n"
+            "  - plain-tag # inline comment\n"
+            "caps:\n"
+            "  - gpu\n"
+            "  - linux # host os\n"
+            "---\n"
+            "Body.\n"
+        )
+        parsed_caps = parse_idea_markdown(md_caps)
+        self.assertEqual(parsed_caps["tags"], ["a: b", "om1-remote", "plain-tag"])
+        self.assertEqual(parsed_caps["capabilities_required"], ["gpu", "linux"])
+
+        md_req = (
+            "---\n"
+            "title: Capabilities Required Block\n"
+            "capabilities_required:\n"
+            "  - 'cuda:12'\n"
+            "  - docker # container runtime\n"
+            "not a key value line\n"
+            "  - ignored-after-malformed\n"
+            "---\n"
+            "Body.\n"
+        )
+        parsed_req = parse_idea_markdown(md_req)
+        self.assertEqual(parsed_req["capabilities_required"], ["cuda:12", "docker"])
+
+        md_empty = (
+            "---\n"
+            "title: Empty Block\n"
+            "tags:\n"
+            "---\n"
+            "Body.\n"
+        )
+        parsed_empty = parse_idea_markdown(md_empty)
+        self.assertEqual(parsed_empty["tags"], [])
 
     def test_malformed_frontmatter_and_clamping(self) -> None:
         unclosed = "---\ntitle: Unclosed\npriority: 90\nBody without closing fence."
