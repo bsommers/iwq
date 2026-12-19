@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "iwq"
-version = "0.1.0"
+version = "0.2.0"
 description = "Idea Work Queue (IWQ): durable SQLite WAL work queue, CLI, loopback HTTP/MCP server, and Temporal adapter contract."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -37,6 +37,8 @@ Repository = "https://github.com/bsommers/iwq"
 iwq = "iwq.cli:main"
 iwq-httpd = "iwq.httpd:main"
 iwq-mcp = "iwq.mcp_server:main"
+iwq-tui = "iwq.tui:main"
+iwq-gui = "iwq.gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

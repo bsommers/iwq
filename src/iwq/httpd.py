@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +16,7 @@ from . import __version__
 from .mcp_server import handle_jsonrpc
 from .models import FencingError, NotFoundError, ValidationError
 from .store import IdeaStore
+from .web_ui import APP_CSS, APP_JS, INDEX_HTML
 
 DEFAULT_BIND = "127.0.0.1:8796"
 
@@ -67,10 +69,16 @@ class IwqHttpHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+        self._send_bytes(status, body, "application/json; charset=utf-8")
+
+    def _send_bytes(self, status: int, body: bytes, content_type: str, *, csp: str | None = None) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if csp:
+            self.send_header("Content-Security-Policy", csp)
         self.end_headers()
         self.wfile.write(body)
 
@@ -101,6 +109,37 @@ class IwqHttpHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         try:
+            if path == "/":
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    INDEX_HTML.encode("utf-8"),
+                    "text/html; charset=utf-8",
+                    csp="default-src 'self'",
+                )
+                return
+
+            if path == "/ui/app.css":
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    APP_CSS.encode("utf-8"),
+                    "text/css; charset=utf-8",
+                    csp="default-src 'self'",
+                )
+                return
+
+            if path == "/ui/app.js":
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    APP_JS.encode("utf-8"),
+                    "application/javascript; charset=utf-8",
+                    csp="default-src 'self'",
+                )
+                return
+
+            if path == "/v1/events/stream":
+                self._stream_events(qs)
+                return
+
             if path in ("/health", "/healthz"):
                 doc = self.server.store.doctor()
                 self._send_json(
@@ -141,6 +180,52 @@ class IwqHttpHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
         except ValidationError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+    def _stream_events(self, qs: dict[str, list[str]]) -> None:
+        since_id = int(qs.get("since", ["0"])[0])
+        max_events = int(qs.get("max_events", ["0"])[0])
+        timeout_sec = float(qs.get("timeout", ["0"])[0])
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+
+        try:
+            self.wfile.write(b": iwq events\n\n")
+            self.wfile.flush()
+
+            last_id = since_id
+            sent = 0
+            idle_ticks = 0
+            started = time.monotonic()
+
+            while True:
+                recent = self.server.store.list_events(limit=200)
+                new_events = sorted((e for e in recent if e.event_id > last_id), key=lambda e: e.event_id)
+                for ev in new_events:
+                    payload = json.dumps(ev.to_dict())
+                    frame = f"id: {ev.event_id}\ndata: {payload}\n\n".encode("utf-8")
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                    last_id = ev.event_id
+                    sent += 1
+                    idle_ticks = 0
+                    if max_events > 0 and sent >= max_events:
+                        return
+
+                if timeout_sec > 0 and (time.monotonic() - started) >= timeout_sec:
+                    return
+
+                idle_ticks += 1
+                if idle_ticks >= 30:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    idle_ticks = 0
+                time.sleep(0.2)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._guard_loopback():

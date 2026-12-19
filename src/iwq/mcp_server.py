@@ -128,6 +128,18 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "iwq_cancel",
+        "description": "Cancel a non-terminal queued or leased idea.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["idea_id"],
+            "properties": {
+                "idea_id": {"type": "string"},
+                "reason": {"type": "string", "default": ""},
+            },
+        },
+    },
 ]
 
 
@@ -197,6 +209,13 @@ def call_tool(store: IdeaStore, name: str, args: dict[str, Any]) -> dict[str, An
             limit=int(args.get("limit", 100)),
         )
         return {"events": [e.to_dict() for e in events]}
+    if name == "iwq_cancel":
+        item = store.cancel(
+            idea_id=str(args["idea_id"]),
+            reason=str(args.get("reason", "")),
+            actor="mcp",
+        )
+        return {"idea": item.to_dict()}
     raise KeyError(f"unknown tool: {name}")
 
 

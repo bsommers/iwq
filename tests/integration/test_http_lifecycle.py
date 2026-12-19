@@ -15,6 +15,9 @@ sys.path.insert(0, str(ROOT / "src"))
 from iwq.httpd import create_server  # noqa: E402
 
 
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _req(url: str, method: str = "GET", payload: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -23,10 +26,11 @@ def _req(url: str, method: str = "GET", payload: dict | None = None, headers: di
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with _OPENER.open(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        return err.code, json.loads(err.read().decode("utf-8"))
+        with err:
+            return err.code, json.loads(err.read().decode("utf-8"))
 
 
 class HttpLifecycleIntegrationTest(unittest.TestCase):
@@ -104,6 +108,49 @@ class HttpLifecycleIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         self.assertEqual(mcp_resp["result"]["structuredContent"]["idea"]["status"], "completed")
+
+    def test_web_ui_assets_and_security_headers(self) -> None:
+        cases = [
+            ("/", "text/html; charset=utf-8", "Idea Work Queue"),
+            ("/ui/app.css", "text/css; charset=utf-8", "--accent"),
+            ("/ui/app.js", "application/javascript; charset=utf-8", "/v1/events/stream"),
+        ]
+        for path, expected_ct, snippet in cases:
+            with self.subTest(path=path):
+                with _OPENER.open(f"{self.base}{path}", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), expected_ct)
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    csp = resp.headers.get("Content-Security-Policy")
+                    self.assertIsNotNone(csp)
+                    self.assertIn("default-src 'self'", csp)
+                    body = resp.read().decode("utf-8")
+                    self.assertIn(snippet, body)
+
+    def test_sse_events_stream_bounded(self) -> None:
+        for idx in (1, 2):
+            st, _ = _req(
+                f"{self.base}/v1/ideas",
+                method="POST",
+                payload={"title": f"SSE Idea {idx}", "spec_markdown": "Stream test", "priority": 60},
+            )
+            self.assertEqual(st, 201)
+
+        with _OPENER.open(
+            f"{self.base}/v1/events/stream?since=0&max_events=2&timeout=3",
+            timeout=5,
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Content-Type"), "text/event-stream")
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+            raw = resp.read().decode("utf-8")
+
+        self.assertIn(": iwq events", raw)
+        data_lines = [line for line in raw.splitlines() if line.startswith("data: ")]
+        self.assertEqual(len(data_lines), 2)
+        events = [json.loads(line[len("data: ") :]) for line in data_lines]
+        self.assertTrue(all(ev["event_type"] == "enqueued" for ev in events))
+        self.assertLess(events[0]["event_id"], events[1]["event_id"])
 
 
 if __name__ == "__main__":

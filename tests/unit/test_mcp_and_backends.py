@@ -31,6 +31,7 @@ class McpAndBackendsTest(unittest.TestCase):
             tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
             self.assertIn("iwq_enqueue", tool_names)
             self.assertIn("iwq_claim", tool_names)
+            self.assertIn("iwq_cancel", tool_names)
 
             enq = handle_jsonrpc(
                 {
@@ -91,6 +92,81 @@ class McpAndBackendsTest(unittest.TestCase):
             )
             assert events is not None
             self.assertGreaterEqual(len(events["result"]["structuredContent"]["events"]), 3)
+
+    def test_mcp_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = IdeaStore(Path(tmp) / "mcp_cancel.db")
+            store.init_db()
+
+            enq = handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "iwq_enqueue",
+                        "arguments": {"title": "Cancel Me", "spec_markdown": "Via MCP"},
+                    },
+                },
+                store,
+            )
+            assert enq is not None
+            idea_id = enq["result"]["structuredContent"]["idea"]["idea_id"]
+
+            cancel_resp = handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "iwq_cancel",
+                        "arguments": {"idea_id": idea_id, "reason": "no longer needed"},
+                    },
+                },
+                store,
+            )
+            assert cancel_resp is not None
+            self.assertFalse(cancel_resp["result"]["isError"])
+            idea = cancel_resp["result"]["structuredContent"]["idea"]
+            self.assertEqual(idea["status"], "cancelled")
+            self.assertEqual(idea["error_detail"], "no longer needed")
+
+            ev_resp = handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "iwq_events", "arguments": {"idea_id": idea_id}},
+                },
+                store,
+            )
+            assert ev_resp is not None
+            events = ev_resp["result"]["structuredContent"]["events"]
+            self.assertTrue(any(e["event_type"] == "cancelled" and e["actor"] == "mcp" for e in events))
+
+            repeat_resp = handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "iwq_cancel", "arguments": {"idea_id": idea_id}},
+                },
+                store,
+            )
+            assert repeat_resp is not None
+            self.assertTrue(repeat_resp["result"]["isError"])
+
+            missing_resp = handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "iwq_cancel", "arguments": {"idea_id": "idea-missing"}},
+                },
+                store,
+            )
+            assert missing_resp is not None
+            self.assertTrue(missing_resp["result"]["isError"])
 
     def test_loopback_bind_guard(self) -> None:
         self.assertEqual(validate_loopback_bind("127.0.0.1:8796"), ("127.0.0.1", 8796))

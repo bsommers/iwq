@@ -15,7 +15,7 @@ from iwq.models import (
 )
 from iwq.store import IdeaStore, default_db_path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ACTIVE_LEASE_STATUSES",
