@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iwq"
+version = "0.1.0"
+description = "Idea Work Queue (IWQ): durable SQLite WAL work queue, CLI, loopback HTTP/MCP server, and Temporal adapter contract."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Bill Sommers" },
+]
+keywords = ["work-queue", "sqlite", "wal", "fencing", "mcp", "temporal", "dark-factory"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
+dependencies = []
+
+[project.optional-dependencies]
+temporal = ["temporalio>=1.7.0"]
+dev = ["pytest>=8.0", "ruff>=0.6.0", "mypy>=1.10"]
+
+[project.urls]
+Homepage = "https://github.com/bsommers/iwq"
+Repository = "https://github.com/bsommers/iwq"
+
+[project.scripts]
+iwq = "iwq.cli:main"
+iwq-httpd = "iwq.httpd:main"
+iwq-mcp = "iwq.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"

@@ -1,0 +1,32 @@
+# Verification & build artifacts
+target/
+target/verify/
+dist/
+build/
+*.egg-info/
+
+# Workspace runtime directories
+output/*
+input/*
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local SQLite databases & WAL sidecars
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*.swo
