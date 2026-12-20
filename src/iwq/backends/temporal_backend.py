@@ -813,157 +813,12 @@ class TemporalSdkTransport:
 
     @staticmethod
     def build_idea_workflow_classes(workflow_name: str = "IdeaWorkflow") -> dict[str, Any]:
-        """Build Temporal @workflow.defn IdeaWorkflow and @activity.defn stubs lazily."""
+        """Return module-level Temporal @workflow.defn IdeaWorkflow and @activity.defn stubs lazily."""
+        del workflow_name
         TemporalSdkTransport._require_sdk_static()
-        from temporalio import activity, workflow  # type: ignore[import-not-found]
+        from . import _temporal_sdk_defs as sdk_defs
 
-        activity_map: dict[str, Any] = {}
-        for act_name in TEMPORAL_ACTIVITIES:
-            def _make_activity(name: str) -> Any:
-                @activity.defn(name=name)
-                async def _activity_stub(payload: dict[str, Any]) -> dict[str, Any]:
-                    activity.heartbeat(f"{name}:{payload.get('idea_id', '')}")
-                    return {"activity": name, "ok": True, "idea_id": payload.get("idea_id", "")}
-
-                _activity_stub.__name__ = name
-                return _activity_stub
-
-            activity_map[act_name] = _make_activity(act_name)
-
-        @workflow.defn(name=workflow_name)
-        class IdeaWorkflow:
-            def __init__(self) -> None:
-                self._item: dict[str, Any] = {}
-                self._paused: bool = False
-                self._approved: bool = False
-                self._cancelled: bool = False
-                self._compensations: list[dict[str, Any]] = []
-                self._events: list[dict[str, Any]] = []
-
-            def _append_event(self, event_type: str, actor: str, payload: dict[str, Any]) -> None:
-                self._events.append(
-                    {
-                        "event_id": len(self._events) + 1,
-                        "idea_id": self._item.get("idea_id", ""),
-                        "event_type": event_type,
-                        "actor": actor,
-                        "lease_epoch": int(self._item.get("lease_epoch", 0)),
-                        "payload": dict(payload),
-                        "created_at": to_iso(workflow.now()),
-                    }
-                )
-
-            def _record_compensation(self, reason: str) -> None:
-                if int(self._item.get("attempt", 0)) >= 1 or self._item.get("lease_owner"):
-                    self._compensations.append(
-                        _compensation_record(
-                            reason=reason,
-                            attempt=int(self._item.get("attempt", 0)),
-                            lease_epoch=int(self._item.get("lease_epoch", 0)),
-                            at_iso=to_iso(workflow.now()),
-                        )
-                    )
-
-            @workflow.run
-            async def run(self, idea: dict[str, Any]) -> dict[str, Any]:
-                self._item = dict(idea)
-                self._append_event(
-                    "enqueued",
-                    "workflow",
-                    {
-                        "priority": self._item.get("priority", 50),
-                        "target_profile": self._item.get("target_profile", "auto"),
-                    },
-                )
-                try:
-                    for act_name in TEMPORAL_ACTIVITIES:
-                        await workflow.wait_condition(lambda: not self._paused or self._cancelled)
-                        if self._cancelled:
-                            return self.get_state()
-                        if act_name == "ShipApproval":
-                            self._item["status"] = IdeaStatus.AWAITING_APPROVAL.value
-                            await workflow.wait_condition(
-                                lambda: self._approved or self._cancelled
-                            )
-                            if self._cancelled:
-                                return self.get_state()
-                        await workflow.execute_activity(
-                            act_name,
-                            self._item,
-                            start_to_close_timeout=timedelta(minutes=5),
-                            heartbeat_timeout=timedelta(seconds=60),
-                        )
-                        self._append_event(
-                            "activity_completed",
-                            "workflow",
-                            {"activity": act_name},
-                        )
-                    if not self._cancelled:
-                        self._item["status"] = IdeaStatus.COMPLETED.value
-                        self._item["updated_at"] = to_iso(workflow.now())
-                        self._append_event("completed", "workflow", {})
-                except Exception as exc:
-                    self._record_compensation(str(exc))
-                    self._item["status"] = IdeaStatus.FAILED.value
-                    self._item["error_detail"] = str(exc)
-                    self._item["updated_at"] = to_iso(workflow.now())
-                    self._append_event("failed", "workflow", {"error_detail": str(exc)})
-                return self.get_state()
-
-            @workflow.signal(name="approve_ship")
-            def approve_ship(self, payload: dict[str, Any] | None = None) -> None:
-                self._approved = True
-                self._append_event("signal_approve_ship", "signal", dict(payload or {}))
-
-            @workflow.signal(name="pause_execution")
-            def pause_execution(self, payload: dict[str, Any] | None = None) -> None:
-                self._paused = True
-                self._append_event("signal_pause_execution", "signal", dict(payload or {}))
-
-            @workflow.signal(name="resume_execution")
-            def resume_execution(self, payload: dict[str, Any] | None = None) -> None:
-                self._paused = False
-                self._append_event("signal_resume_execution", "signal", dict(payload or {}))
-
-            @workflow.signal(name="cancel_idea")
-            def cancel_idea(self, payload: dict[str, Any] | None = None) -> None:
-                data = dict(payload or {})
-                reason = str(data.get("reason") or "cancelled via signal")
-                actor = str(data.get("actor") or "signal")
-                if self._item.get("status") not in TERMINAL_STATUSES:
-                    self._cancelled = True
-                    self._record_compensation(reason)
-                    self._item["status"] = IdeaStatus.CANCELLED.value
-                    self._item["lease_owner"] = None
-                    self._item["lease_expires_at"] = None
-                    self._item["error_detail"] = reason
-                    self._item["updated_at"] = to_iso(workflow.now())
-                    self._append_event(
-                        "cancelled",
-                        actor,
-                        {"reason": reason, "signal": "cancel_idea"},
-                    )
-
-            @workflow.query(name="get_state")
-            def get_state(self) -> dict[str, Any]:
-                return {
-                    "idea_id": self._item.get("idea_id", ""),
-                    "status": self._item.get("status", IdeaStatus.PENDING.value),
-                    "paused": self._paused,
-                    "approved": self._approved,
-                    "compensations": [dict(c) for c in self._compensations],
-                    "attempt": int(self._item.get("attempt", 0)),
-                    "lease_epoch": int(self._item.get("lease_epoch", 0)),
-                    "lease_owner": self._item.get("lease_owner"),
-                    "event_count": len(self._events),
-                    "item": dict(self._item),
-                }
-
-            @workflow.query(name="get_events")
-            def get_events(self) -> list[dict[str, Any]]:
-                return [dict(event) for event in self._events]
-
-        return {"IdeaWorkflow": IdeaWorkflow, "activities": activity_map}
+        return {"IdeaWorkflow": sdk_defs.IdeaWorkflow, "activities": dict(sdk_defs.DEFAULT_ACTIVITIES)}
 
     @staticmethod
     def create_temporal_worker(
@@ -1092,7 +947,10 @@ class TemporalSdkTransport:
             query = f'WorkflowType="{self.config.workflow_name}"'
             async for wf in client.list_workflows(query):
                 handle = client.get_workflow_handle(wf.id)
-                state = await handle.query("get_state")
+                try:
+                    state = await handle.query("get_state", rpc_timeout=timedelta(seconds=3))
+                except Exception:
+                    continue
                 raw = state.get("item")
                 if not raw:
                     continue
