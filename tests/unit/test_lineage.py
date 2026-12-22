@@ -19,6 +19,8 @@ from iwq.lineage import (  # noqa: E402
     LineageGraph,
     build_lineage_graph,
     escape_cypher_str,
+    hydradb_vertex_id,
+    to_hydradb_batches,
     to_opencypher_statements,
 )
 from iwq.models import IwqError  # noqa: E402
@@ -35,6 +37,7 @@ class _MockHydraHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b"{}"
         self.__class__.requests_seen.append({
             "path": self.path,
+            "auth": self.headers.get("Authorization"),
             "body": json.loads(raw.decode("utf-8")),
         })
         self.send_response(self.__class__.status_code)
@@ -315,6 +318,98 @@ class LineageTest(unittest.TestCase):
             posted = _MockHydraHandler.requests_seen[1]["body"]
             self.assertIn("statements", posted)
             self.assertEqual(len(posted["statements"]), res["statements"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5.0)
+
+    def test_hydradb_vertex_ids_and_batches(self) -> None:
+        vid1 = hydradb_vertex_id("idea:alpha")
+        vid2 = hydradb_vertex_id("idea:alpha")
+        vid3 = hydradb_vertex_id("idea:beta")
+        self.assertEqual(vid1, vid2)
+        self.assertNotEqual(vid1, vid3)
+        self.assertGreater(vid1, 0)
+        self.assertLessEqual(vid1, 0x7FFFFFFFFFFFFFFF)
+
+        self._seed_sample_store()
+        graph, _ = build_lineage_graph(self.store)
+        batches = to_hydradb_batches(graph)
+        self.assertGreater(len(batches), 0)
+
+        node_batches = [b for b in batches if b["kind"] == "nodes"]
+        edge_batches = [b for b in batches if b["kind"] == "edges"]
+        self.assertGreater(len(node_batches), 0)
+        self.assertGreater(len(edge_batches), 0)
+
+        for batch in node_batches:
+            label = batch["label"]
+            self.assertTrue(
+                batch["query"].startswith(
+                    f"UNWIND $rows AS row MERGE (n {{id: row.id}}) SET n:{label}, n.node_id = row.node_id"
+                ),
+                batch["query"],
+            )
+            for row in batch["parameters"]["rows"]:
+                self.assertIsInstance(row["id"], int)
+                self.assertGreater(row["id"], 0)
+                self.assertIsInstance(row["node_id"], str)
+
+        for batch in edge_batches:
+            rel_type = batch["rel_type"]
+            self.assertEqual(
+                batch["query"],
+                f"UNWIND $rows AS row CREATE (a {{id: row.src}})-[:{rel_type}]->(b {{id: row.dst}})",
+            )
+            for row in batch["parameters"]["rows"]:
+                self.assertIsInstance(row["src"], int)
+                self.assertIsInstance(row["dst"], int)
+
+    def test_projector_hydradb_api_mode_auth_and_error_preserves_cursor(self) -> None:
+        self._seed_sample_store()
+        _MockHydraHandler.requests_seen = []
+        _MockHydraHandler.status_code = 200
+        _MockHydraHandler.response_body = b'{"error":{"code":"bad","message":"boom"}}'
+
+        server = HTTPServer(("127.0.0.1", 0), _MockHydraHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}"
+            projector = HydraDBProjector(
+                self.store,
+                hydradb_url=url,
+                graph_id="default",
+                cell_id="cell-0",
+                auth_token="test-tok",
+                api_mode="hydradb",
+                timeout=5.0,
+            )
+            with self.assertRaises(IwqError):
+                projector.project_once()
+            self.assertEqual(projector.read_cursor(), 0)
+            self.assertEqual(_MockHydraHandler.requests_seen[0]["path"], "/v1/graphs/default/query")
+            self.assertEqual(_MockHydraHandler.requests_seen[0]["auth"], "Bearer test-tok")
+            self.assertEqual(_MockHydraHandler.requests_seen[0]["body"]["cell_id"], "cell-0")
+
+            _MockHydraHandler.requests_seen = []
+            _MockHydraHandler.status_code = 500
+            _MockHydraHandler.response_body = b"server error"
+            with self.assertRaises(IwqError):
+                projector.project_once()
+            self.assertEqual(projector.read_cursor(), 0)
+
+            _MockHydraHandler.requests_seen = []
+            _MockHydraHandler.status_code = 200
+            _MockHydraHandler.response_body = b'{"columns":[],"rows":[]}'
+            res = projector.project_once()
+            self.assertTrue(res["projected"])
+            self.assertEqual(res["hydradb_api_mode"], "hydradb")
+            self.assertGreater(res["hydradb_batches"], 0)
+            self.assertGreater(res["new_cursor"], 0)
+            self.assertEqual(projector.read_cursor(), res["new_cursor"])
+            self.assertEqual(len(_MockHydraHandler.requests_seen), res["hydradb_batches"])
         finally:
             server.shutdown()
             server.server_close()

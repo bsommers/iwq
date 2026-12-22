@@ -163,6 +163,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_lin_proj = lin_sub.add_parser("project", parents=[common], help="Incrementally project new events to HydraDB")
     p_lin_proj.add_argument("--hydradb-url", default=os.environ.get("HYDRADB_URL") or None, help="HydraDB HTTP base URL")
+    p_lin_proj.add_argument("--hydradb-graph", default=os.environ.get("IWQ_HYDRADB_GRAPH", "default"), help="HydraDB graph ID (default: default)")
+    p_lin_proj.add_argument("--hydradb-cell", default=os.environ.get("IWQ_HYDRADB_CELL", "cell-0"), help="HydraDB cell ID (default: cell-0)")
+    p_lin_proj.add_argument("--hydradb-token-file", default=os.environ.get("IWQ_HYDRADB_TOKEN_FILE") or None, help="Path to HydraDB bearer token file")
+    p_lin_proj.add_argument("--hydradb-api-mode", choices=("auto", "hydradb", "legacy"), default="auto", help="HydraDB HTTP protocol mode")
     p_lin_proj.add_argument("--cursor", default=None, help="Cursor file path")
     p_lin_proj.add_argument("--dry-run", action="store_true", help="Compute projection without pushing or advancing cursor")
 
@@ -382,10 +386,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.lineage_cmd == "project":
                 cursor_path = Path(os.path.expanduser(args.cursor)) if args.cursor else None
+                token_file = Path(os.path.expanduser(args.hydradb_token_file)) if args.hydradb_token_file else None
                 projector = HydraDBProjector(
                     store,
                     cursor_path=cursor_path,
                     hydradb_url=args.hydradb_url,
+                    graph_id=args.hydradb_graph,
+                    cell_id=args.hydradb_cell,
+                    token_file=token_file,
+                    api_mode=args.hydradb_api_mode,
                 )
                 res = projector.project_once(dry_run=args.dry_run)
                 _emit(res, args.json)

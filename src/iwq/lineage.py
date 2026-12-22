@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -455,6 +456,87 @@ def build_lineage_graph(
     return graph, max_event_id
 
 
+def hydradb_vertex_id(node_id: str) -> int:
+    """Return a deterministic positive 63-bit integer vertex ID for HydraDB."""
+    digest = hashlib.sha256(node_id.encode("utf-8")).digest()
+    return (int.from_bytes(digest[:8], "big") & 0x7FFFFFFFFFFFFFFF) or 1
+
+
+def _normalize_hydradb_prop(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else ""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return str(value).replace("\x00", "")
+
+
+def to_hydradb_batches(graph: LineageGraph) -> list[dict[str, Any]]:
+    """Emit deterministic HydraDB UNWIND node/edge batches (integer vertex IDs)."""
+    batches: list[dict[str, Any]] = []
+
+    nodes_by_label: dict[str, list[LineageNode]] = {}
+    for node_id in sorted(graph.nodes):
+        node = graph.nodes[node_id]
+        label = _validate_ident(node.label, "label")
+        nodes_by_label.setdefault(label, []).append(node)
+
+    for label in sorted(nodes_by_label):
+        nodes = nodes_by_label[label]
+        prop_keys: list[str] = sorted({
+            _validate_ident(k, "property")
+            for node in nodes
+            for k in node.properties
+            if k not in {"id", "node_id"}
+        })
+        set_clauses = [f"n:{label}", "n.node_id = row.node_id"]
+        set_clauses.extend(f"n.{key} = row.{key}" for key in prop_keys)
+        rows: list[dict[str, Any]] = []
+        for node in nodes:
+            row: dict[str, Any] = {
+                "id": hydradb_vertex_id(node.node_id),
+                "node_id": node.node_id.replace("\x00", ""),
+            }
+            for key in prop_keys:
+                row[key] = _normalize_hydradb_prop(node.properties.get(key))
+            rows.append(row)
+        batches.append({
+            "kind": "nodes",
+            "label": label,
+            "query": f"UNWIND $rows AS row MERGE (n {{id: row.id}}) SET {', '.join(set_clauses)}",
+            "parameters": {"rows": rows},
+        })
+
+    edges_by_type: dict[str, list[LineageEdge]] = {}
+    for edge in sorted(graph.edges, key=lambda e: (e.rel_type, e.src_id, e.dst_id)):
+        rel_type = _validate_ident(edge.rel_type, "relationship type")
+        edges_by_type.setdefault(rel_type, []).append(edge)
+
+    for rel_type in sorted(edges_by_type):
+        rows = [
+            {
+                "src": hydradb_vertex_id(edge.src_id),
+                "dst": hydradb_vertex_id(edge.dst_id),
+            }
+            for edge in edges_by_type[rel_type]
+        ]
+        batches.append({
+            "kind": "edges",
+            "rel_type": rel_type,
+            "query": f"UNWIND $rows AS row CREATE (a {{id: row.src}})-[:{rel_type}]->(b {{id: row.dst}})",
+            "parameters": {"rows": rows},
+        })
+
+    return batches
+
+
 def to_opencypher_statements(graph: LineageGraph) -> list[str]:
     """Emit deterministic, idempotent OpenCypher MERGE statements for a LineageGraph."""
     statements: list[str] = []
@@ -504,7 +586,14 @@ class HydraDBProjector:
         cursor_path: Path | None = None,
         hydradb_url: str | None = None,
         timeout: float = 5.0,
+        graph_id: str = "default",
+        cell_id: str = "cell-0",
+        auth_token: str | None = None,
+        token_file: Path | None = None,
+        api_mode: str = "auto",
     ) -> None:
+        if api_mode not in {"auto", "hydradb", "legacy"}:
+            raise ValueError(f"Unsupported api_mode: {api_mode!r}")
         self.store = store
         self.cursor_path = (
             Path(cursor_path)
@@ -513,6 +602,88 @@ class HydraDBProjector:
         )
         self.hydradb_url = hydradb_url.strip() if hydradb_url else None
         self.timeout = float(timeout)
+        self.graph_id = graph_id.strip() or "default"
+        self.cell_id = cell_id.strip() or "cell-0"
+        self.auth_token = auth_token.strip() if auth_token else None
+        self.token_file = Path(os.path.expanduser(str(token_file))) if token_file is not None else None
+        self.api_mode = api_mode
+
+    def _resolve_auth_token(self) -> str | None:
+        if self.auth_token:
+            return self.auth_token
+        if self.token_file is not None:
+            try:
+                tok = self.token_file.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise IwqError(f"Failed to read HydraDB token file {self.token_file}: {exc}") from exc
+            return tok or None
+        env_tok = os.environ.get("IWQ_HYDRADB_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        env_file = os.environ.get("IWQ_HYDRADB_TOKEN_FILE", "").strip()
+        if env_file:
+            path = Path(os.path.expanduser(env_file))
+            try:
+                tok = path.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise IwqError(f"Failed to read HydraDB token file {path}: {exc}") from exc
+            return tok or None
+        return None
+
+    def _effective_api_mode(self) -> str:
+        if self.api_mode in {"hydradb", "legacy"}:
+            return self.api_mode
+        return "hydradb" if self._resolve_auth_token() else "legacy"
+
+    def query_hydradb(self, query: str, parameters: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Execute an OpenCypher query against HydraDB POST /v1/graphs/{graph_id}/query."""
+        if not self.hydradb_url:
+            raise IwqError("hydradb_url is required for query_hydradb")
+        graph_seg = urllib.parse.quote(self.graph_id, safe="")
+        endpoint = f"{self.hydradb_url.rstrip('/')}/v1/graphs/{graph_seg}/query"
+        payload = {
+            "cell_id": self.cell_id,
+            "query": query,
+            "parameters": parameters or {},
+        }
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        token = self._resolve_auth_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+        handlers: list[urllib.request.BaseHandler] = []
+        if _is_loopback_url(endpoint):
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        try:
+            with opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            finally:
+                exc.close()
+            raise IwqError(f"HydraDB HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise IwqError(f"HydraDB request failed: {exc}") from exc
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise IwqError(f"HydraDB returned invalid JSON: {exc}") from exc
+        if isinstance(data, dict) and data.get("error"):
+            raise IwqError(f"HydraDB query error: {data['error']}")
+        return data if isinstance(data, dict) else {"result": data}
+
+    def _post_hydradb_batches(self, batches: list[dict[str, Any]]) -> int:
+        for batch in batches:
+            self.query_hydradb(batch["query"], batch["parameters"])
+        return len(batches)
 
     def read_cursor(self) -> int:
         """Read last projected event_id from cursor_path (0 when absent)."""
@@ -598,8 +769,16 @@ class HydraDBProjector:
                 content = json.dumps(graph.to_dict(), indent=2, sort_keys=True) + "\n"
             _atomic_write_text(out_path, content)
 
-        if self.hydradb_url and not dry_run and statements:
-            self._post_cypher(statements)
+        hydradb_api_mode: str | None = None
+        hydradb_batches = 0
+        if self.hydradb_url and not dry_run:
+            hydradb_api_mode = self._effective_api_mode()
+            if hydradb_api_mode == "hydradb":
+                batches = to_hydradb_batches(graph)
+                if batches:
+                    hydradb_batches = self._post_hydradb_batches(batches)
+            elif statements:
+                self._post_cypher(statements)
 
         new_cursor = since
         if not dry_run and max_event_id > since:
@@ -620,4 +799,7 @@ class HydraDBProjector:
             summary["export_format"] = export_format
         if self.hydradb_url is not None:
             summary["hydradb_url"] = self.hydradb_url
+            if hydradb_api_mode is not None:
+                summary["hydradb_api_mode"] = hydradb_api_mode
+                summary["hydradb_batches"] = hydradb_batches
         return summary
